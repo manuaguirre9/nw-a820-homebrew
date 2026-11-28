@@ -1,8 +1,9 @@
 """The installer window (Walkman-Homebrew-Installer.exe): for people who are not developers. It watches for the
 Walkman, says plainly what it found, allows only the step that makes sense (Sony's official 1.02 first, then the
 homebrew), and runs the same checked steps as install.py. Spanish or English after Windows' language.
-International NWZ-A82x units and any other Sony Walkman get a read-only diagnostic report instead, which the
-window offers to share as a GitHub issue."""
+International NWZ-A82x units (MTP, no drive letter) install through Sony's own updater, which opens in its window;
+any other Sony Walkman gets a read-only diagnostic report instead, which the window offers to share as a GitHub
+issue."""
 import ctypes, datetime, os, platform, queue, subprocess, sys, threading, time, traceback, webbrowser
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -37,8 +38,20 @@ T = {
     'nodrive_d': ('Windows todavía no muestra su memoria. Esperá unos segundos; si no aparece, desconectalo y volvé a conectarlo.',
                   "Windows doesn't show its storage yet. Wait a few seconds; if it doesn't appear, unplug it and connect it again."),
     'intl_t': ('Modelo internacional (NWZ-A82x)', 'International model (NWZ-A82x)'),
-    'intl_d': ('Este modelo todavía no está soportado. Podés ayudar a que lo esté: tocá "Guardar informe" y compartilo en GitHub. El informe solo lee datos; no cambia nada del Walkman.',
-               "This model isn't supported yet. You can help: press \"Save report\" and share it on GitHub. The report only reads information; it changes nothing on the Walkman."),
+    'intl_d': ('Windows lo ve pero todavía no responde. Esperá unos segundos; si sigue así, desconectalo y volvé a conectarlo. Si no se arregla, tocá "Guardar informe" y compartilo en GitHub.',
+               "Windows sees it but it doesn't answer yet. Wait a few seconds; if it stays like this, unplug it and connect it again. If that doesn't help, press \"Save report\" and share it on GitHub."),
+    'nwz_t': ('%s · modelo internacional', '%s · international model'),
+    'nwz_d': ('Listo para instalar (experimental: probado en un NWZ-A829). El instalador copia el homebrew y abre el actualizador de Sony en su propia ventana (Windows pide permiso: respondé "Sí"). Seguí sus pasos hasta que diga que terminó. Unos 5 minutos.',
+              "Ready to install (experimental: tested on one NWZ-A829). The installer copies the homebrew and opens Sony's updater in its own window (Windows asks for permission: answer \"Yes\"). Follow its steps until it says it's done. About 5 minutes."),
+    'p_sony': ('Se abrió el actualizador de Sony: seguí sus pasos. No desconectes el Walkman. (%d s)',
+               "Sony's updater is open: follow its steps. Don't unplug the Walkman. (%d s)"),
+    'p_copy_n': ('Copiando el homebrew al Walkman… (%d de %d)', 'Copying the homebrew to the Walkman… (%d of %d)'),
+    'done_install_nwz': ('Si el actualizador de Sony dijo que terminó, ¡listo! Cuando el Walkman vuelva a conectarse, esta ventana va a decir "homebrew instalado".\n\nPara abrir el reproductor: en el Walkman de Sony, mantené apretado HOME 3 segundos. La primera vez te pregunta el idioma. Para volver al Walkman de Sony, otra vez HOME 3 segundos.',
+                         "If Sony's updater said it finished: done! Once the Walkman connects again, this window will say \"homebrew installed\".\n\nTo open the player: in Sony's Walkman, hold HOME for 3 seconds. The first time it asks for the language. To go back to Sony's Walkman, HOME for 3 seconds again."),
+    'done_uninstall_nwz': ('Si el actualizador de Sony dijo que terminó, el Walkman volvió al firmware oficial de Sony. La carpeta HB quedó en su memoria; podés borrarla cuando quieras.',
+                           "If Sony's updater said it finished, the Walkman is back on Sony's official firmware. The HB folder is still on it; delete it whenever you like."),
+    'confirm_uninstall_nwz': ('Esto desactiva el homebrew y abre el actualizador de Sony con el firmware oficial: seguí sus pasos (unos 5 minutos). ¿Seguir?',
+                              "This turns the homebrew off and opens Sony's updater with the official firmware: follow its steps (about 5 minutes). Continue?"),
     'other_t': ('%s: todavía no es compatible', "%s: not supported yet"),
     'other_d': ('Por ahora el homebrew funciona en el NW-A826, NW-A828 y NW-A829. Podés ayudar a que funcione en el tuyo: tocá "Guardar informe" y compartilo en GitHub. El informe solo lee datos; no cambia nada del Walkman.',
                 'For now the homebrew works on the NW-A826, NW-A828 and NW-A829. You can help bring it to yours: press "Save report" and share it on GitHub. The report only reads information; it changes nothing on the Walkman.'),
@@ -272,6 +285,15 @@ class App:
             self.last_usb = sony_usb()
         return self.last_usb
 
+    def nwz(self, n):
+        """(device id, info) of the NWZ-A82x over MTP; opening it is slow, so asked again only every 30 s"""
+        c = getattr(self, 'nwz_cache', None)
+        if c and c[2] and time.time() - c[0] < 30:
+            return c[1], c[2]
+        did, info = I.find_intl()
+        self.nwz_cache = (time.time(), did, info)
+        return did, info
+
     def detect(self, n):
         d, info = I.scan()
         if info:
@@ -287,7 +309,10 @@ class App:
             q = fwtrig.inquiry(dr)
             if q and q['vendor'] == 'SONY' and ('WALKMAN' in q['product'].upper() or q['product'].upper().startswith('NW')):
                 return {'kind': 'sony', 'name': q['product']}
-        if pids & set(INTL_PIDS):
+        if pids & set(INTL_PIDS):	# an NWZ-A82x over MTP: what it has comes from its files
+            did, info = self.nwz(n)
+            if info:
+                return {'kind': 'nwz', 'did': did, 'info': info}
             return {'kind': 'intl'}
         if pids & set(JP_PIDS):
             return {'kind': 'nodrive'}
@@ -311,6 +336,15 @@ class App:
             self.status('#e8a33d', tr('nodrive_t'), tr('nodrive_d')); self.set_steps(1, 0, 0); self.main_button(None)
         elif k == 'intl':
             self.status('#e8a33d', tr('intl_t'), tr('intl_d')); self.set_steps(1, 0, 0); self.main_button('b_report')
+        elif k == 'nwz':
+            info = s['info']
+            name = next((m for m in I.INTL_MODELS if m in (info.get('model') or '')), None)
+            if not name:
+                self.status('#e8a33d', tr('other_t', info.get('model') or '?'), tr('other_d')); self.set_steps(1, 0, 0); self.main_button('b_report')
+            elif info['boot'] and info['booted'] and info['hbver']:	# installed: HB is there and the hook ran it
+                self.installed(name, info['hbver'])
+            else:
+                self.status('#1e8e3e', tr('nwz_t', name), tr('nwz_d')); self.set_steps(1, 1, 0); self.main_button('b_install')
         elif k == 'sony':
             self.status('#e8a33d', tr('sony_t'), tr('sony_d', s['name'])); self.set_steps(1, 0, 0); self.main_button('b_report')
         else:
@@ -322,21 +356,25 @@ class App:
                 self.status('#e8a33d', tr('other_t', name), tr('other_d')); self.set_steps(1, 0, 0); self.main_button('b_report')
             elif info['rev'] != '1.02':
                 self.status('#e8a33d', tr('old_t', name, info['rev']), tr('old_d')); self.set_steps(1, 0, 0); self.main_button('b_firmware')
-            elif info['subrev'] == I.HOOK_SUBREV:	# installed: update only to something newer than what it has
-                have, mine = s.get('hbver'), I.version_key(VERSION)
-                if have and I.version_key(have) == mine:
-                    self.status('#1e8e3e', tr('current_t', name), tr('current_d', have)); self.main_button(None, 'b_uptodate')
-                elif have and I.version_key(have) > mine:
-                    self.status('#e8a33d', tr('newer_t', name), tr('newer_d', have, VERSION)); self.main_button(None, 'b_uptodate')
-                else:	# older, or from before the version file (0.2.0 and earlier)
-                    self.status('#1e8e3e', tr('hook_t', name), tr('hook_d', have, VERSION) if have else tr('hook_d_old', VERSION))
-                    self.main_button('b_update')
-                self.set_steps(1, 1, 1)
-                self.b_uninstall.pack(side='right', padx=8)
+            elif info['subrev'] == I.HOOK_SUBREV:
+                self.installed(name, s.get('hbver'))
             else:
                 self.status('#1e8e3e', tr('ready_t', name), tr('ready_d')); self.set_steps(1, 1, 0); self.main_button('b_install')
         if changed and s:
             self.log('found: %s' % ({k2: v for k2, v in s.items()}))
+
+    def installed(self, name, have):
+        """the homebrew is on it: update only to something newer than what it has"""
+        mine = I.version_key(VERSION)
+        if have and I.version_key(have) == mine:
+            self.status('#1e8e3e', tr('current_t', name), tr('current_d', have)); self.main_button(None, 'b_uptodate')
+        elif have and I.version_key(have) > mine:
+            self.status('#e8a33d', tr('newer_t', name), tr('newer_d', have, VERSION)); self.main_button(None, 'b_uptodate')
+        else:	# older, or from before the version file (0.2.0 and earlier)
+            self.status('#1e8e3e', tr('hook_t', name), tr('hook_d', have, VERSION) if have else tr('hook_d_old', VERSION))
+            self.main_button('b_update')
+        self.set_steps(1, 1, 1)
+        self.b_uninstall.pack(side='right', padx=8)
 
     # ---------- actions ----------
     def on_main(self):
@@ -346,22 +384,63 @@ class App:
             self.on_report(); return
         if not self.battery.get():
             messagebox.showinfo(tr('title'), tr('need_battery')); return
+        if self.state['kind'] == 'nwz':
+            self.run(self.action, None, self.state['info'], self.state['did']); return
         self.run(self.action, self.state['drive'], self.state['info'])
 
     def on_uninstall(self):
-        if self.busy or not self.state or self.state.get('kind') != 'walkman':
+        if self.busy or not self.state or self.state.get('kind') not in ('walkman', 'nwz'):
             return
         if not self.battery.get():
             messagebox.showinfo(tr('title'), tr('need_battery')); return
+        if self.state['kind'] == 'nwz':
+            if messagebox.askyesno(tr('title'), tr('confirm_uninstall_nwz')):
+                self.run('uninstall', None, self.state['info'], self.state['did'])
+            return
         if messagebox.askyesno(tr('title'), tr('confirm_uninstall')):
             self.run('uninstall', self.state['drive'], self.state['info'])
 
-    def run(self, action, drive, info):
+    def run(self, action, drive, info, did=None):
         self.busy = True
+        self.nwz_cache = None	# what is on it changes
         self.b_main.config(state='disabled')
         self.b_uninstall.pack_forget()
         self.status('#1a73e8', tr('working_t'), '')
-        threading.Thread(target=self.work, args=(action, drive, info), daemon=True).start()
+        work = self.work_nwz if did else self.work
+        threading.Thread(target=work, args=(action, did or drive, info), daemon=True).start()
+
+    def work_nwz(self, action, did, info):
+        """an NWZ-A82x: files over MTP, the firmware through Sony's updater (the user follows its window)"""
+        q = self.q
+        prog = lambda text, pct=None: q.put(('prog', text, pct))
+        sony = lambda secs: prog(tr('p_sony', int(secs)), None)
+        try:
+            I.check_intl_model(info)
+            prog(tr('p_download'), 0)
+            folder, official = I.intl_updater(I.DEFAULT_CACHE, lambda done, total: prog(tr('p_download'), 100 * done / max(total, 1)))
+            prog(tr('p_check'), None)
+            hook = I.intl_hook_firmware(official)
+            a2d = I.a2d_hb(official, I.build_hb.INTLKEY)
+            if action == 'uninstall':
+                I.disable_homebrew_mtp(did)
+                self.flashing = True
+                I.run_sony_updater(folder, official, sony)
+                q.put(('done', tr('done_uninstall_nwz'), False)); return
+            prog(tr('p_copy'), 0)
+            I.copy_homebrew_mtp(did, I.DEFAULT_HB, a2d, lambda i, n: prog(tr('p_copy_n', i, n), 100 * i / n))
+            if action == 'b_install':
+                self.flashing = True
+                I.run_sony_updater(folder, hook, sony)
+                q.put(('done', tr('done_install_nwz'), True)); return
+            q.put(('done', tr('done_update'), True))
+        except I.InstallError as e:
+            q.put(('log', str(e)))
+            q.put(('error', e.es if ES else str(e)))
+        except Exception as e:
+            q.put(('log', traceback.format_exc()))
+            q.put(('error', repr(e)))
+        finally:
+            self.flashing = False
 
     def work(self, action, drive, info):
         q = self.q
@@ -423,6 +502,16 @@ class App:
             except OSError:
                 pass
             lines.append('  %s  inquiry=%s  devinfo=%s%s' % (d, q, info, '  homebrew=%s' % hbver if hbver else ''))
+        lines += ['', 'Portable devices (MTP):']
+        try:
+            import wpd
+            for did, name, maker in wpd.devices():
+                lines.append('  %s  maker=%s  %s' % (name, maker, did))
+            did, info = I.find_intl()
+            if did:
+                lines.append('  NWZ-A82x: %s' % info)
+        except Exception as e:
+            lines.append('  (%r)' % e)
         lines += ['', 'Installer log (last lines):']
         try:
             lines += open(os.path.join(I.DEFAULT_CACHE, 'installer.log'), encoding='utf-8').read().splitlines()[-60:]
@@ -500,6 +589,11 @@ def selftest(path):
         official = I.official_firmware(I.DEFAULT_CACHE)
         I.hook_firmware(official)
         I.a2d_hb(official)
+        folder, intl = I.intl_updater(I.DEFAULT_CACHE)
+        I.intl_hook_firmware(intl)
+        I.a2d_hb(intl, I.build_hb.INTLKEY)
+        import wpd
+        lines.append('portable devices: %d' % len(wpd.devices()))
         files = sorted(os.path.relpath(os.path.join(r, f), I.DEFAULT_HB) for r, _, fs in os.walk(I.DEFAULT_HB) for f in fs)
         lines.append('bundled HB: %s' % ', '.join(files))
         ok = 'bin' + os.sep + 'hbplayer' in files

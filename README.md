@@ -154,16 +154,21 @@ Nothing it does touches your positions or settings.
 
 The international NWZ-A826/A828/A829 use the same hardware and almost the same firmware (same kernel, near-identical
 root filesystem; the differences are the UI binary, USB mode (MTP) and the key the update package is encrypted with).
-**Status: the homebrew runs on a real NWZ-A829** (installed by hand by [@GustavoAco](https://github.com/GustavoAco),
-see [#2](https://github.com/manuaguirre9/nw-a820-homebrew/issues/2)), but the installer does not support these models
-yet, so please wait for a release that says so. What we know:
+**Status: experimental.** The homebrew runs on a real NWZ-A829 (installed by hand by
+[@GustavoAco](https://github.com/GustavoAco), see [#2](https://github.com/manuaguirre9/nw-a820-homebrew/issues/2)),
+and since 0.4.0 the installer supports these models too. Its international path has not been tested end to end on a
+unit yet, so read what it does first:
 
-- the Walkman only shows up as an MTP media device (no drive letter), so `fwtrig.py` and the drive copy can't be used;
-  the `HB` folder can be copied over MTP;
-- Sony's international updater doesn't detect the Walkman on Windows 10/11 (it looks for the `WUDFRd` driver, the
-  device uses `WUDFWpd`); it works on Windows XP, or with a small patch to a copy of `FWUpdaterCom.dll`;
-- `python build_hb.py --variant intl` builds the hook from the official NWZ-A820 1.02 (international key, no Simple
-  Mode patch); this exact build has not been flashed on a device yet.
+- the Walkman only shows up as an MTP media device (no drive letter), so the installer copies `HB` over MTP (Windows
+  Portable Devices, `firmware/wpd.py`) and reads `HBersion.txt` and `HBoot_log.txt` to know what is installed;
+- the firmware is flashed by **Sony's own updater**, which opens in its own window: Windows asks for permission to run
+  it, then follow its steps until it says it's done. The installer downloads Sony's international updater, checks it
+  by MD5 and patches its `FWUpdaterCom.dll` on your computer (7 bytes: it looks for the `WUDFRd` driver, Windows 10/11
+  use `WUDFWpd`); no Sony file is shipped with this project;
+- the hook firmware (`python build_hb.py --variant intl`: the official NWZ-A820 1.02, international key, no Simple Mode
+  patch) is checked by its root filesystem, which is identical to the one running on the unit in #2;
+- uninstalling turns `HBoot.sh` off and runs Sony's updater with the official 1.02;
+- from the command line: `python install.py --intl [--check | --uninstall | --reflash]`.
 
 If you have one, or another Walkman you'd like to see supported, and want to help: open the installer with the Walkman
 connected and press **Save report** (it only reads information and changes nothing). It saves `Walkman-report.txt`

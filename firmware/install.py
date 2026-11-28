@@ -1,4 +1,6 @@
 """One-step installer for the NW-A82x (Japanese 1.02 firmware) homebrew. Windows, Python 3 + cryptography.
+International NWZ-A82x units (MTP only, no drive letter): python install.py --intl [--check | --uninstall | --reflash],
+see "international models" below.
 The same steps run behind the installer window (installer_gui.py, built into Walkman-Homebrew-Installer.exe).
 
   python install.py --check       finds the Walkman, downloads and checks Sony's updater, builds the hook firmware;
@@ -29,9 +31,22 @@ OFFICIAL_MD5 = 'fa3c6ae0152eb26c9ce94570735f0318'	# NW_WM_FW.UPG inside it: JP 1
 HOOK_MD5 = 'ee63d042897953614389f6224051275a'	# build_hb.build_hook(official): 1.02-41
 A2D_MD5 = '106ac24f1f4295a152788165fcb30fc4'	# patch_a2d.py on the official a2d_demo_app (the tested unit's)
 CACERT_URL = 'https://curl.se/ca/cacert.pem'
-VERSION = '0.3.0'	# this release of the homebrew; written to H:\HB\version.txt when it is copied
+VERSION = '0.4.0'	# this release of the homebrew; written to H:\HB\version.txt when it is copied
 MODELS = ('NW-A826', 'NW-A828', 'NW-A829')
 HOOK_SUBREV = '41'
+
+# international NWZ-A82x: Sony's own updater (patched so it finds the Walkman on Windows 10/11) flashes it, the
+# files go over MTP. The hook is checked by its uncompressed root filesystem: the same as on the NWZ-A829 that runs
+# the homebrew (GustavoAco, issue #2); only the gzip around it can differ between Python versions.
+INTL_UPDATER_URL = 'http://walkman.update.sony.net/fw/pc/ZA820/NWZ-A820_V1_02.exe'
+INTL_UPDATER_MD5 = '251a466c90e5d7c6ab2a2215d0c8b99b'
+INTL_OFFICIAL_MD5 = 'fbc2ca819b5131aa7bb4245cafc740ce'	# NW_WM_FW.UPG inside it: intl 1.02
+INTL_HOOK_ROOTFS_MD5 = '50da94cac92cb7cc4e3db64180ad7083'	# build_hb.build_hook(official, 'intl'): its rootfs tar
+INTL_DLL = 'FWUpdaterCom.dll'
+INTL_DLL_MD5, INTL_DLL_PATCHED_MD5 = '47344d9d137ee1c11edbbb20e6acaf88', '00fb3d6bd41b116114441fec2fd68e0a'
+INTL_DLL_PATCH = (0x2FA08, b'WUDFRd\0\0', b'WUDFWpd\0')	# the driver it looks for: Windows 10/11 use WUDFWpdMtp
+INTL_MODELS = ('NWZ-A826', 'NWZ-A828', 'NWZ-A829')
+INTL_USB = 'vid_054c&pid_035b'
 DEFAULT_HB = os.path.join(BUNDLE, 'HB') if FROZEN else os.path.join(HERE, '..', 'build', 'HB')
 DEFAULT_CACHE = os.path.join(os.path.expanduser('~'), '.walkman-hb')
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -103,21 +118,22 @@ def check_model(info):
 
 # ---------- Sony's firmware and what is built from it ----------
 
-def official_firmware(cache, progress=None):
-    """Sony's JP 1.02 NW_WM_FW.UPG (bytes), from the updater downloaded once into cache. progress(done, total)"""
+def sony_updater(cache, url, want_md5, out, files='NW_WM_FW.UPG', progress=None):
+    """Sony's updater from url, downloaded once into cache and checked; the files of its cabinet that match files
+    (an expand.exe pattern) extracted into cache/out, which is returned. progress(done, total)"""
     os.makedirs(cache, exist_ok=True)
-    exe = os.path.join(cache, 'NW-A820_V1_02.exe')
-    if not os.path.exists(exe) or md5(open(exe, 'rb').read()) != UPDATER_MD5:
-        say('downloading Sony\'s updater (12 MB) from %s' % UPDATER_URL)
+    exe = os.path.join(cache, url.rsplit('/', 1)[1])
+    if not os.path.exists(exe) or md5(open(exe, 'rb').read()) != want_md5:
+        say('downloading Sony\'s updater (12 MB) from %s' % url)
         hook = (lambda n, bs, total: progress(min(n * bs, total), total)) if progress else None
         try:
-            urllib.request.urlretrieve(UPDATER_URL, exe + '.part', hook)
+            urllib.request.urlretrieve(url, exe + '.part', hook)
         except OSError as e:
             raise InstallError('could not download Sony\'s firmware (%s). Check the internet connection and try again.' % e,
                                'No se pudo descargar el firmware de Sony (%s). Revisá la conexión a internet y probá de nuevo.' % e)
         os.replace(exe + '.part', exe)
     d = open(exe, 'rb').read()
-    if md5(d) != UPDATER_MD5:
+    if md5(d) != want_md5:
         os.remove(exe)
         raise InstallError('Sony\'s updater did not download correctly (MD5 %s). Try again.' % md5(d),
                            'El firmware de Sony no se descargó bien (MD5 %s). Probá de nuevo.' % md5(d))
@@ -125,17 +141,22 @@ def official_firmware(cache, progress=None):
     if i < 0:
         raise InstallError('no cabinet inside Sony\'s updater', 'El archivo de Sony no tiene el formato esperado.')
     n = struct.unpack_from('<I', d, i + 8)[0]
-    cab = os.path.join(cache, 'fw.cab')
+    cab = os.path.join(cache, out + '.cab')
     open(cab, 'wb').write(d[i:i + n])
-    out = os.path.join(cache, 'cab')
-    os.makedirs(out, exist_ok=True)
-    r = subprocess.run([os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'expand.exe'), cab, '-F:NW_WM_FW.UPG', out],
+    dst = os.path.join(cache, out)
+    os.makedirs(dst, exist_ok=True)
+    r = subprocess.run([os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'expand.exe'), cab, '-F:' + files, dst],
                        capture_output=True, creationflags=NO_WINDOW)
-    upg = os.path.join(out, 'NW_WM_FW.UPG')
-    if r.returncode or not os.path.exists(upg):
+    if r.returncode or not os.path.exists(os.path.join(dst, 'NW_WM_FW.UPG')):
         raise InstallError('could not extract the firmware from Sony\'s updater (expand.exe)',
                            'No se pudo extraer el firmware del archivo de Sony (expand.exe).')
-    b = open(upg, 'rb').read()
+    return dst
+
+
+def official_firmware(cache, progress=None):
+    """Sony's JP 1.02 NW_WM_FW.UPG (bytes), from the updater downloaded once into cache. progress(done, total)"""
+    d = sony_updater(cache, UPDATER_URL, UPDATER_MD5, 'cab', progress=progress)
+    b = open(os.path.join(d, 'NW_WM_FW.UPG'), 'rb').read()
     if md5(b) != OFFICIAL_MD5:
         raise InstallError('the official firmware does not have the expected MD5 (%s)' % md5(b),
                            'El firmware oficial no es el esperado (MD5 %s). No se instaló nada.' % md5(b))
@@ -152,17 +173,18 @@ def hook_firmware(official):
     return hook
 
 
-def rootfs_file(official, name):
+def rootfs_file(official, name, key=build_hb.JPKEY):
     """one file of the official firmware's root filesystem"""
-    sig, files = unpack(official, build_hb.JPKEY)
+    sig, files = unpack(official, key)
     t = tarfile.open(fileobj=io.BytesIO(gzip.decompress(files[3])))
     return t.extractfile(name).read()
 
 
-def a2d_hb(official):
-    """Sony/CSR's Bluetooth tool, patched to start with the remembered device (homebrew/bt/patch_a2d.py)"""
+def a2d_hb(official, key=build_hb.JPKEY):
+    """Sony/CSR's Bluetooth tool, patched to start with the remembered device (homebrew/bt/patch_a2d.py); the
+    international firmware has the same binary"""
     try:
-        b = patch_a2d.patch(rootfs_file(official, './usr/local/test/bt/a2d_demo_app'))
+        b = patch_a2d.patch(rootfs_file(official, './usr/local/test/bt/a2d_demo_app', key))
     except ValueError as e:
         raise InstallError('patching the Bluetooth helper: %s' % e, 'Falló la preparación del ayudante de Bluetooth: %s' % e)
     if md5(b) != A2D_MD5:
@@ -269,6 +291,197 @@ def disable_homebrew(drive):
         os.replace(boot, boot + '.off')
 
 
+# ---------- international models (NWZ-A82x): MTP and Sony's updater ----------
+
+def intl_updater(cache, progress=None):
+    """Sony's international updater, unpacked into cache/intl, with its DLL patched to find the Walkman on Windows
+    10/11 (Sony's copy looks for the driver WUDFRd; current Windows use WUDFWpdMtp). The patch is applied here, to
+    the copy downloaded from Sony: no Sony file is shipped. Returns (folder, official firmware bytes)"""
+    d = sony_updater(cache, INTL_UPDATER_URL, INTL_UPDATER_MD5, 'intl', '*', progress)	# fresh files every time
+    official = open(os.path.join(d, 'NW_WM_FW.UPG'), 'rb').read()
+    if md5(official) != INTL_OFFICIAL_MD5:
+        raise InstallError('the official international firmware does not have the expected MD5 (%s)' % md5(official),
+                           'El firmware oficial internacional no es el esperado (MD5 %s). No se instaló nada.' % md5(official))
+    dll = os.path.join(d, INTL_DLL)
+    b = bytearray(open(dll, 'rb').read())
+    off, old, new = INTL_DLL_PATCH
+    if md5(b) != INTL_DLL_MD5 or b[off:off + len(old)] != old:
+        raise InstallError('Sony\'s updater is not the expected one (%s)' % md5(b), 'El actualizador de Sony no es el esperado.')
+    b[off:off + len(new)] = new
+    if md5(b) != INTL_DLL_PATCHED_MD5:
+        raise InstallError('could not prepare Sony\'s updater (%s)' % md5(b), 'No se pudo preparar el actualizador de Sony.')
+    open(dll, 'wb').write(b)
+    say('official international firmware 1.02: OK (%s); Sony\'s updater ready for Windows 10/11' % INTL_OFFICIAL_MD5)
+    return d, official
+
+
+def intl_hook_firmware(official):
+    """the hook firmware for the NWZ-A82x, checked by its root filesystem (the tested unit's) and its other files
+    (Sony's, unchanged)"""
+    hook = build_hb.build_hook(official, 'intl')
+    sig, files = unpack(hook, build_hb.INTLKEY)
+    osig, ofiles = unpack(official, build_hb.INTLKEY)
+    tar = gzip.decompress(files[3])
+    if sig != osig or files[:3] != ofiles[:3] or md5(tar) != INTL_HOOK_ROOTFS_MD5:
+        raise InstallError('the hook firmware came out different (%s): not flashing it' % md5(tar),
+                           'El firmware modificado no salió idéntico al probado (%s). No se instaló nada.' % md5(tar))
+    say('international hook firmware 1.02-%s: OK (rootfs %s, file %s)' % (HOOK_SUBREV, INTL_HOOK_ROOTFS_MD5, md5(hook)))
+    return hook
+
+
+def find_intl():
+    """(device id, info) of the first NWZ-A82x Windows sees over MTP; (id, None) if it does not answer (busy);
+    (None, None) if there is none. info: model, firmware, name, manufacturer, hbver (HB\version.txt), boot
+    (HB\boot.sh is there), booted (HB\boot_log.txt is there: the hook firmware ran it)"""
+    import wpd
+    for did, name, maker in wpd.devices():
+        if INTL_USB not in did.lower():
+            continue
+        try:
+            with wpd.Device(did) as dev:
+                info = dev.info()
+                v = dev.read('HB/version.txt')
+                info['hbver'] = v.decode('utf-8', 'replace').strip() if v and len(v) < 32 else None
+                info['boot'] = bool(dev.find('HB/boot.sh'))
+                info['booted'] = bool(dev.find('HB/boot_log.txt'))
+            return did, info
+        except Exception as e:	# busy (Sony's updater, Explorer copying) or not answering yet
+            say('MTP: %s: %r' % (name, e))
+            return did, None
+    return None, None
+
+
+def check_intl_model(info):
+    if not any(m in (info.get('model') or '') for m in INTL_MODELS):
+        raise InstallError('%s is not an NWZ-A82x' % info.get('model'), '%s no es un NWZ-A82x.' % info.get('model'))
+
+
+def copy_homebrew_mtp(did, hb, a2d, progress=None):
+    """copy_homebrew over MTP: the files of hb to HB on the Walkman, the Bluetooth helper, certificates, the content
+    folders and version.txt; the player is read back to check it. progress(done, total)"""
+    import wpd
+    if not os.path.isdir(hb) or not os.path.exists(os.path.join(hb, 'bin', 'hbplayer')):
+        raise InstallError('no homebrew build at %s: run "sh build_all.sh" first (or use --hb)' % hb,
+                           'Faltan los archivos del homebrew en %s.' % hb)
+    todo = [(os.path.join(r, f), os.path.relpath(os.path.join(r, f), hb).replace(os.sep, '/'))
+            for r, _, fs in os.walk(hb) for f in fs]
+    try:
+        with wpd.Device(did) as dev:
+            for i, (src, rel) in enumerate(todo):
+                dev.write('HB/' + rel, open(src, 'rb').read())
+                if progress:
+                    progress(i + 1, len(todo) + 1)
+            dev.write('HB/bin/a2d_hb', a2d)
+            if not dev.find('HB/cacert.pem'):
+                try:
+                    dev.write('HB/cacert.pem', urllib.request.urlopen(CACERT_URL, timeout=30).read())
+                    say('certificates for HTTPS: cacert.pem')
+                except OSError as e:
+                    say('(no cacert.pem: %s; podcasts will use HTTPS without checking certificates)' % e)
+            for f in ('Music', 'Audiolibros', 'Podcasts', 'Juegos'):
+                dev.mkdirs(f)
+            dev.write('HB/version.txt', (VERSION + '\n').encode())
+            if dev.read('HB/bin/hbplayer') != open(os.path.join(hb, 'bin', 'hbplayer'), 'rb').read():
+                raise InstallError('the copy of the player on the Walkman is not intact. Try again.',
+                                   'La copia del reproductor en el Walkman no quedó bien. Probá de nuevo.')
+    except InstallError:
+        raise
+    except Exception as e:
+        raise InstallError('copying to the Walkman over MTP failed (%s). Unplug it, plug it in again, close other programs'
+                           ' that use it and retry.' % e,
+                           'Falló la copia al Walkman (%s). Desconectalo, volvé a conectarlo, cerrá otros programas que lo'
+                           ' estén usando y probá de nuevo.' % e)
+    say('%d files copied to HB over MTP' % (len(todo) + 2))
+    return len(todo) + 2
+
+
+def disable_homebrew_mtp(did):
+    """HB\boot.sh -> HB\boot.sh.off over MTP: the next boot is stock even with the hook firmware"""
+    import wpd
+    with wpd.Device(did) as dev:
+        b = dev.read('HB/boot.sh')
+        if b is not None:
+            dev.write('HB/boot.sh.off', b)
+            dev.delete('HB/boot.sh')
+
+
+def run_sony_updater(folder, upg, tick=None):
+    """puts upg in the updater's folder and runs Sony's updater, which the user follows (it has no silent mode); it
+    copies the firmware, the Walkman flashes it and restarts. Returns when its window is closed"""
+    p = os.path.join(folder, 'NW_WM_FW.UPG')
+    open(p, 'wb').write(upg)
+    if md5(open(p, 'rb').read()) != md5(upg):
+        raise InstallError('could not write the firmware for Sony\'s updater', 'No se pudo preparar el firmware.')
+    say('starting Sony\'s updater with %s' % md5(upg))
+    t0 = time.time()
+    h = shell_run(os.path.join(folder, 'FWUpdater.exe'), folder)
+    k32 = ctypes.windll.kernel32
+    try:
+        h = ctypes.c_void_p(h)
+        while k32.WaitForSingleObject(h, 1000) == 0x102:	# WAIT_TIMEOUT
+            if tick:
+                tick(time.time() - t0)
+        code = ctypes.c_ulong(0)
+        k32.GetExitCodeProcess(h, ctypes.byref(code))
+    finally:
+        k32.CloseHandle(h)
+    say('Sony\'s updater closed (exit %s) after %d s' % (code.value, time.time() - t0))
+    return code.value
+
+
+class _SHELLEXECUTEINFO(ctypes.Structure):
+    _fields_ = [('cbSize', ctypes.c_ulong), ('fMask', ctypes.c_ulong), ('hwnd', ctypes.c_void_p), ('lpVerb', ctypes.c_wchar_p),
+                ('lpFile', ctypes.c_wchar_p), ('lpParameters', ctypes.c_wchar_p), ('lpDirectory', ctypes.c_wchar_p),
+                ('nShow', ctypes.c_int), ('hInstApp', ctypes.c_void_p), ('lpIDList', ctypes.c_void_p), ('lpClass', ctypes.c_wchar_p),
+                ('hkeyClass', ctypes.c_void_p), ('dwHotKey', ctypes.c_ulong), ('hIcon', ctypes.c_void_p), ('hProcess', ctypes.c_void_p)]
+
+
+def shell_run(exe, cwd, params=None):
+    """starts exe the way a double click does: Windows treats Sony's FWUpdater.exe as an installer (its name, no
+    execution level in its manifest) and asks for permission, which a plain CreateProcess can't (error 740).
+    Returns the process handle"""
+    sei = _SHELLEXECUTEINFO(cbSize=ctypes.sizeof(_SHELLEXECUTEINFO), fMask=0x40, lpVerb='open', lpFile=exe,	# SEE_MASK_NOCLOSEPROCESS
+                            lpParameters=params, lpDirectory=cwd, nShow=1)
+    if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)) or not sei.hProcess:
+        err = ctypes.GetLastError()
+        if err == 1223:	# ERROR_CANCELLED: "No" in Windows' permission window
+            raise InstallError('Windows asked for permission to run Sony\'s updater and it was not given. Try again and'
+                               ' answer "Yes".',
+                               'Windows pidió permiso para abrir el actualizador de Sony y no se lo diste. Probá de nuevo y'
+                               ' respondé "Sí".')
+        raise InstallError('could not start Sony\'s updater (error %d)' % err, 'No se pudo abrir el actualizador de Sony (error %d).' % err)
+    return sei.hProcess
+
+
+def main_intl(a, ask):
+    did, info = find_intl()
+    if not info:
+        raise InstallError('no NWZ-A82x found over MTP. Connect it with USB and try again.',
+                           'No encontré el NWZ-A82x. Conectalo por USB y probá de nuevo.')
+    say('Walkman: %s firmware %s (MTP); homebrew %s%s' % (info['model'], info['firmware'], info['hbver'] or 'none',
+                                                       ', the hook ran' if info['booted'] else ''))
+    check_intl_model(info)
+    folder, official = intl_updater(a.cache)
+    hook = intl_hook_firmware(official)
+    a2d = a2d_hb(official, build_hb.INTLKEY)
+    if a.check:
+        say('(check only: nothing written to the Walkman)'); return
+    if a.uninstall:
+        if not ask('Run Sony\'s updater with the official firmware?'):
+            return
+        disable_homebrew_mtp(did)
+        run_sony_updater(folder, official)
+        say('\nDone if Sony\'s updater said so: stock firmware. Delete HB whenever you like.')
+        return
+    copy_homebrew_mtp(did, a.hb, a2d)
+    if info['booted'] and info['boot'] and not a.reflash:
+        say('\nDone: homebrew updated (the hook firmware is already there).'); return
+    if not ask('Run Sony\'s updater with the hook firmware? Follow its steps; keep the cable connected.'):
+        return
+    run_sony_updater(folder, hook)
+    say('\nDone if Sony\'s updater said so. Unplug the Walkman; HOME for 3 s opens the player.')
+
+
 # ---------- command line ----------
 
 def main():
@@ -281,10 +494,17 @@ def main():
     ap.add_argument('--cache', default=DEFAULT_CACHE)
     ap.add_argument('--yes', action='store_true', help='do not ask before flashing')
     ap.add_argument('--reflash', action='store_true', help='flash 1.02-41 even if the Walkman has it (to test the flashing)')
+    ap.add_argument('--intl', action='store_true', help='an international NWZ-A82x (MTP, Sony\'s updater)')
     a = ap.parse_args()
     if sys.platform != 'win32':
         sys.exit('this installer runs on Windows (it talks to the Walkman with SCSI pass-through)')
     ask = lambda q: a.yes or input(q + ' Type "yes": ').strip().lower() == 'yes'
+    if a.intl:
+        try:
+            main_intl(a, ask)
+        except InstallError as e:
+            sys.exit('\nERROR: %s' % e)
+        return
     try:
         drive, info = find_walkman(a.drive)
         say('Walkman: %s firmware %s-%s on %s' % (info['product'], info['rev'], info['subrev'], drive))

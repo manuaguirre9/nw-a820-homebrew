@@ -114,6 +114,11 @@ if os.path.exists(os.path.join(fw, 'install.py')) and sys.platform == 'win32':
                    'o = i.official_firmware(i.CACHE); h = i.build_hb.build_hook(o); a = i.a2d_hb(o); '
                    'print(i.md5(o) == i.OFFICIAL_MD5, i.md5(h) == i.HOOK_MD5, i.md5(a) == i.A2D_MD5)' % fw])
     step('installer firmware chain (official, hook, a2d_hb = known MD5s)', rc == 0 and out.strip().endswith('True True True'), out.strip()[-200:])
+    # the international one: Sony's NWZ updater, its DLL patched for Windows 10/11, the hook's rootfs = the tested unit's
+    rc, out = run([sys.executable, '-c', 'import sys; sys.path.insert(0, %r); import install as i; '
+                   'd, o = i.intl_updater(i.DEFAULT_CACHE); h = i.intl_hook_firmware(o); a = i.a2d_hb(o, i.build_hb.INTLKEY); '
+                   'print(i.md5(open(i.os.path.join(d, i.INTL_DLL), "rb").read()) == i.INTL_DLL_PATCHED_MD5, i.md5(a) == i.A2D_MD5, "INTL OK")' % fw])
+    step('installer international chain (updater DLL patch, hook rootfs, a2d_hb)', rc == 0 and out.strip().endswith('True True INTL OK'), out.strip()[-200:])
 else:
     print('(installer test skipped: no firmware/ folder here)')
 
